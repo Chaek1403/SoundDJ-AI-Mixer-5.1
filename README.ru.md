@@ -100,7 +100,7 @@ sudo pacman -S python python-pyqt6 pipewire pipewire-pulse pulseaudio-utils
 GUI запускается системным `python3` (с `PyQt6`), а нейросетевой воркер `engine_worker.py` — из `.venv`:
 
 ```bash
-git clone git@github.com:Chaek1403/SoundDJ-AI-Mixer-5.1.git
+git clone https://github.com/Chaek1403/SoundDJ-AI-Mixer-5.1.git
 cd SoundDJ-AI-Mixer-5.1
 
 python3 -m venv .venv

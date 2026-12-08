@@ -99,7 +99,7 @@ sudo pacman -S python python-pyqt6 pipewire pipewire-pulse pulseaudio-utils
 The PyQt6 GUI runs under system `python3`, while the ONNX AI worker (`engine_worker.py`) runs inside `.venv`:
 
 ```bash
-git clone git@github.com:Chaek1403/SoundDJ-AI-Mixer-5.1.git
+git clone https://github.com/Chaek1403/SoundDJ-AI-Mixer-5.1.git
 cd SoundDJ-AI-Mixer-5.1
 
 python3 -m venv .venv
