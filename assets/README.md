@@ -1,4 +1,4 @@
-# Медиа-ресурсы репозитория
+# Repository Media Assets
 
-- `demo.mp4` — демонстрационное видео работы SoundDJ (замени на смонтированный ролик перед или после публикации).
-- `banner.png` — заготовка под шапку репозитория (после генерации положи сюда файл `banner.png` и раскомментируй тег вверху `README.md`).
+- `demo.mp4` — demo video of SoundDJ in action (replace with final edited video when ready).
+- `banner.png` — repository header banner slot (place `banner.png` here and uncomment the banner tag at the top of `README.md` and `README.ru.md`).
