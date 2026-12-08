@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Sound DJ (AI Spatial Audio)
+Comment=Real-time AI Stereo Max & Virtual 5.1 Home Theater
+Exec=/home/vaweirr/sound_dj/launch.sh
+Icon=audio-speakers
+Terminal=false
+Categories=AudioVideo;Audio;
+StartupNotify=true
