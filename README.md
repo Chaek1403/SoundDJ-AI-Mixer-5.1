@@ -1,5 +1,4 @@
-<!-- BANNER PLACEHOLDER: place your generated banner at assets/banner.png and uncomment the line below -->
-<!-- <p align="center"><img src="assets/banner.png" alt="SoundDJ — AI Audio Mixer 5.1" width="100%"></p> -->
+<p align="center"><img src="assets/banner.png" alt="SoundDJ — AI Audio Mixer 5.1" width="100%"></p>
 
 <div align="center">
 

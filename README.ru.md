@@ -1,5 +1,4 @@
-<!-- BANNER PLACEHOLDER: положи шапку в assets/banner.png и раскомментируй строку ниже -->
-<!-- <p align="center"><img src="assets/banner.png" alt="SoundDJ — AI Audio Mixer 5.1" width="100%"></p> -->
+<p align="center"><img src="assets/banner.png" alt="SoundDJ — AI Audio Mixer 5.1" width="100%"></p>
 
 <div align="center">
 
