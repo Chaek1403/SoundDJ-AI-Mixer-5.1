@@ -363,7 +363,7 @@ class SoundDJWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Sound DJ — AI Spatial Audio")
+        self.setWindowTitle("Sound DJ v2 — AI Spatial Audio")
         self.resize(980, 720)
         self.setMinimumSize(780, 620)
         self.setStyleSheet(QSS)

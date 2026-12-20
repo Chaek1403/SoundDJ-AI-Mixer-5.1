@@ -32,6 +32,7 @@ from pipewire_ctl import (
     get_default_sink,
     get_sink_channels,
     list_output_devices,
+    list_sinks,
 )
 from spatial_router import CHANNELS_51, SpatialRouter, SpatialTelemetry
 
@@ -39,6 +40,10 @@ from spatial_router import CHANNELS_51, SpatialRouter, SpatialTelemetry
 LOGS_DIR = Path(__file__).resolve().parent / "logs"
 CHUNK_SAMPLES = SpatialRouter.CHUNK_SAMPLES  # 1920 samples = 40 ms @ 48 kHz
 CHUNK_BYTES_2CH = CHUNK_SAMPLES * 2 * 4  # float32le 2ch
+CHUNK_BYTES_6CH = CHUNK_SAMPLES * 6 * 4  # float32le 6ch
+CHANNEL_MAP_51 = "front-left,front-right,front-center,lfe,rear-left,rear-right"
+AUX_ACTIVE_THRESHOLD = 1e-4  # -80 dBFS: any real signal in FC/LFE/RL/RR
+PASSTHROUGH_HOLD_SEC = 2.5   # keep passthrough across brief front-only gaps
 
 
 class SoundDJEngine:
@@ -72,11 +77,17 @@ class SoundDJEngine:
         self._active_mode = "stopped"
         self._target_sink = "auto"
         self._play_channels = 2
+        self._cap_channels = 2
+        self._native_51_active = False
+        self._native_51_last_ts = 0.0
         self._last_log_ts = 0.0
         self._last_fx_logged = "idle"
         self._auto_switch = True
 
+        self._multichannel = False
+        self._cinema_id = ""
         atexit.register(self.cleanup)
+        threading.Thread(target=self._watch_layout, daemon=True).start()
 
     def _emit(self, payload: Dict[str, Any]) -> None:
         if self.ipc_mode:
@@ -114,6 +125,7 @@ class SoundDJEngine:
                 self._emit_log(f"Ошибка YAMNet: {exc}", "WARN")
 
     def _stop_streams(self, restore_override: str = "") -> None:
+        self._cinema_id = ""
         for proc in (self._cap_proc, self._play_proc):
             if proc is not None and proc.poll() is None:
                 proc.terminate()
@@ -126,6 +138,44 @@ class SoundDJEngine:
         self._cap_buf.clear()
         self.sink_mgr.destroy(restore_override=restore_override)
 
+    def _watch_layout(self) -> None:
+        # Track the source format even during long front-only scenes.
+        # Keep pactl calls off the real-time thread.
+        while not self._yamnet_stop.is_set():
+            try:
+                with subprocess.Popen(
+                    ["pactl", "subscribe"], stdout=subprocess.PIPE,
+                    env=dict(os.environ, LC_ALL="C"), bufsize=0,
+                ) as events:
+                    try:
+                        pending = b""
+                        refresh = True
+                        last_id = ""
+                        while not self._yamnet_stop.is_set():
+                            cinema_id = self._cinema_id
+                            if cinema_id and (refresh or last_id != cinema_id):
+                                streams = json.loads(subprocess.check_output(
+                                    ["pactl", "-f", "json", "list", "sink-inputs"], timeout=1))
+                                self._multichannel = any(
+                                    str(item["sink"]) == cinema_id
+                                    and not item["corked"]
+                                    and len(item["channel_map"].split(",")) >= 6
+                                    for item in streams)
+                            last_id = cinema_id
+                            refresh = False
+                            if select.select([events.stdout], [], [], 0.25)[0]:
+                                data = os.read(events.stdout.fileno(), 8192)
+                                if not data:
+                                    break
+                                *lines, pending = (pending + data).split(b"\n")
+                                refresh = any(b"on sink-input " in line for line in lines)
+                    finally:
+                        events.terminate()
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+                pass
+            self._multichannel = False
+            self._yamnet_stop.wait(1)
+
     def _start_streams(self, mode: str) -> None:
         self._stop_streams()
         preferred = get_default_sink() if self._target_sink in ("", "auto") else self._target_sink
@@ -134,9 +184,11 @@ class SoundDJEngine:
             raise RuntimeError("Не найден физический аудиовыход PipeWire.")
 
         if mode == "stereo_monitor":
+            self._cap_channels = 2
             cap_device = f"{phys_sink}.monitor"
             self._emit_log(f"Режим: Мониторинг стерео ({cap_device}) — без виртуального устройства.")
         elif mode == "stereo_active":
+            self._cap_channels = 2
             vsink = self.sink_mgr.create(
                 "SoundDJ_Stereo",
                 "SoundDJ_AI_Stereo_Max",
@@ -165,21 +217,36 @@ class SoundDJEngine:
             )
             self._emit_log(f"Режим: AI Stereo Max → виртуальный вход {vsink} → {phys_sink}")
         elif mode == "surround_51":
+            self._cap_channels = 6
             vsink = self.sink_mgr.create(
                 "SoundDJ_5_1",
                 "SoundDJ_Home_Theater_5.1",
-                channels=2,
-                channel_map="front-left,front-right",
+                channels=6,
+                channel_map=CHANNEL_MAP_51,
                 restore_sink=phys_sink,
             )
             cap_device = f"{vsink}.monitor"
+            self._multichannel = False
+            ids = {d["name"]: d["id"] for d in list_sinks()}
+            self._cinema_id = ids[vsink]
+            # WirePlumber can move the encoder monitor with the default sink.
+            if phys_sink == "AC3_5_1_Optical":
+                captures = json.loads(subprocess.check_output(
+                    ["pactl", "-f", "json", "list", "source-outputs"]))
+                for stream in captures:
+                    props = stream["properties"]
+                    if (props.get("target.object") == phys_sink
+                            and props.get("application.process.binary") == "parec"
+                            and str(stream["source"]) != ids[phys_sink]):
+                        subprocess.run(["pactl", "move-source-output", str(stream["index"]),
+                                        phys_sink + ".monitor"], check=True)
             ac3_ready = check_ac3_plugin_available()
             phys_ch = get_sink_channels(phys_sink)
             self._play_channels = 6 if phys_ch >= 6 else 2
             pacat_cmd = [
                 "pacat",
                 "--playback",
-                "--client-name=SoundDJ",
+                "--client-name=SoundDJ 5.1" if self._play_channels == 6 else "--client-name=SoundDJ",
                 "--format=float32le",
                 "--rate=48000",
                 f"--channels={self._play_channels}",
@@ -188,44 +255,53 @@ class SoundDJEngine:
                 f"--device={phys_sink}",
             ]
             if self._play_channels == 6:
-                pacat_cmd.append("--channel-map=front-left,front-right,front-center,lfe,rear-left,rear-right")
+                # WirePlumber stores per-channel levels by application name.
+                # Keep the six-channel map independent of two-channel playback.
+                pacat_cmd.append(f"--channel-map={CHANNEL_MAP_51}")
+                pacat_cmd.append("--volume=65536")  # Explicit unity on all six PCM channels.
             pacat_env = os.environ.copy()
             pacat_env["PULSE_PROP"] = "node.dont-reconnect=true"
             self._play_proc = subprocess.Popen(pacat_cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL, env=pacat_env)
             out_desc = "6-канальный PCM" if self._play_channels == 6 else "стереопревью, бас сведён в L/R"
             self._emit_log(
-                f"Режим: Домашний кинотеатр 5.1 → {vsink} ({out_desc} в {phys_sink}, a52: {'плагин найден' if ac3_ready else 'плагин не найден'})"
+                f"Режим: Домашний кинотеатр 5.1 → {vsink} (вход 6ch с авто-passthrough, {out_desc} в {phys_sink}, a52: {'плагин найден' if ac3_ready else 'плагин не найден'})"
             )
         else:
             return
 
+        parec_cmd = [
+            "parec",
+            "--format=float32le",
+            "--rate=48000",
+            f"--channels={self._cap_channels}",
+            "--latency-msec=20",
+            "--process-time-msec=10",
+            f"--device={cap_device}",
+        ]
+        if self._cap_channels == 6:
+            parec_cmd.append(f"--channel-map={CHANNEL_MAP_51}")
         self._cap_proc = subprocess.Popen(
-            [
-                "parec",
-                "--format=float32le",
-                "--rate=48000",
-                "--channels=2",
-                "--latency-msec=20",
-                "--process-time-msec=10",
-                f"--device={cap_device}",
-            ],
+            parec_cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
         if self._cap_proc.stdout is not None:
             os.set_blocking(self._cap_proc.stdout.fileno(), False)
         self._cap_buf.clear()
+        self._native_51_active = False
+        self._native_51_last_ts = 0.0
         self._yamnet_history.clear()
         self._yamnet_blocks = 0
         with self._yamnet_lock:
             self._yamnet_pending = None
+        self.router.finish_inference()
         config = self.router.config
         self.router = SpatialRouter(self.dfnet)
         self.router.config = config
         self._active_mode = mode
         self.running = True
 
-    def _read_realtime_chunk(self) -> Optional[bytes]:
+    def _read_realtime_chunk(self, chunk_bytes: int) -> Optional[bytes]:
         """Read one 40 ms PCM chunk and drop stale queued backlog if latency drifts."""
         if self._cap_proc is None or self._cap_proc.stdout is None:
             return None
@@ -233,7 +309,7 @@ class SoundDJEngine:
 
         # Drain all immediately available bytes first
         while True:
-            ready, _, _ = select.select([fd], [], [], 0.0 if len(self._cap_buf) >= CHUNK_BYTES_2CH else 0.08)
+            ready, _, _ = select.select([fd], [], [], 0.0 if len(self._cap_buf) >= chunk_bytes else 0.08)
             if not ready:
                 break
             try:
@@ -243,23 +319,42 @@ class SoundDJEngine:
             if not data:
                 return None
             self._cap_buf.extend(data)
-            if len(self._cap_buf) >= CHUNK_BYTES_2CH * 4:
+            if len(self._cap_buf) >= chunk_bytes * 4:
                 # Prevent runaway memory/buffer growth if pipe already holds a lot
-                excess = (len(self._cap_buf) - CHUNK_BYTES_2CH) // CHUNK_BYTES_2CH
+                excess = (len(self._cap_buf) - chunk_bytes) // chunk_bytes
                 if excess > 0:
-                    del self._cap_buf[: excess * CHUNK_BYTES_2CH]
+                    del self._cap_buf[: excess * chunk_bytes]
 
-        if len(self._cap_buf) < CHUNK_BYTES_2CH:
+        if len(self._cap_buf) < chunk_bytes:
             return b""
 
         # If more than 2 chunks (>80 ms) accumulated, snap back to the freshest chunk
-        if len(self._cap_buf) >= CHUNK_BYTES_2CH * 2:
-            drop_chunks = (len(self._cap_buf) - CHUNK_BYTES_2CH) // CHUNK_BYTES_2CH
-            del self._cap_buf[: drop_chunks * CHUNK_BYTES_2CH]
+        if len(self._cap_buf) >= chunk_bytes * 2:
+            drop_chunks = (len(self._cap_buf) - chunk_bytes) // chunk_bytes
+            del self._cap_buf[: drop_chunks * chunk_bytes]
 
-        out = bytes(self._cap_buf[:CHUNK_BYTES_2CH])
-        del self._cap_buf[:CHUNK_BYTES_2CH]
+        out = bytes(self._cap_buf[:chunk_bytes])
+        del self._cap_buf[:chunk_bytes]
         return out
+
+    @staticmethod
+    def _passthrough_telemetry(pcm6: np.ndarray) -> SpatialTelemetry:
+        rms = np.sqrt(np.mean(pcm6 * pcm6, axis=0))
+        ch_db = {
+            name: float(max(-72.0, 20.0 * np.log10(max(float(rms[i]), 1e-6))))
+            for i, name in enumerate(CHANNELS_51)
+        }
+        return SpatialTelemetry(
+            timestamp=time.monotonic(),
+            channel_db=ch_db,
+            events=[],
+            speech_conf=0.0,
+            pan_angle_deg=0.0,
+            active_fx="idle",
+            fx_progress=0.0,
+            inference_ms=0.0,
+            route_summary="Нативный 5.1 · прямой пропуск (passthrough)",
+        )
 
     def apply_config(self, cfg: Dict[str, Any]) -> None:
         new_mode = cfg.get("mode", self._active_mode)
@@ -373,25 +468,52 @@ class SoundDJEngine:
                     time.sleep(0.05)
                     continue
 
-                raw = self._read_realtime_chunk()
+                chunk_bytes = CHUNK_BYTES_6CH if self._cap_channels == 6 else CHUNK_BYTES_2CH
+                raw = self._read_realtime_chunk(chunk_bytes)
                 if raw is None:
                     time.sleep(0.01)
                     continue
-                if len(raw) < CHUNK_BYTES_2CH:
+                if len(raw) < chunk_bytes:
                     continue
 
-                stereo = np.frombuffer(raw, dtype=np.float32).reshape(CHUNK_SAMPLES, 2).copy()
-                self._yamnet_history.append(stereo)
-                self._yamnet_blocks += 1
-                if self._yamnet_blocks == 4:
-                    self._yamnet_blocks = 0
-                    # One replaceable job, aligned to captured samples (160 ms).
-                    with self._yamnet_lock:
-                        self._yamnet_pending = (self.router, tuple(self._yamnet_history))
-                        self._yamnet_ready.set()
+                use_passthrough = False
+                pcm6: Optional[np.ndarray] = None
+                if self._cap_channels == 6:
+                    pcm6 = np.frombuffer(raw, dtype=np.float32).reshape(CHUNK_SAMPLES, 6).copy()
+                    now_mono = time.monotonic()
+                    if float(np.max(np.abs(pcm6[:, 2:6]))) > AUX_ACTIVE_THRESHOLD:
+                        self._native_51_last_ts = now_mono
+                    use_passthrough = self._multichannel or (
+                        self._native_51_last_ts > 0.0
+                        and (now_mono - self._native_51_last_ts) <= PASSTHROUGH_HOLD_SEC
+                    )
+                    if use_passthrough != self._native_51_active:
+                        self._native_51_active = use_passthrough
+                        if use_passthrough:
+                            self._emit_log("Обнаружен нативный 5.1 — прямой пропуск (passthrough) без AI-обработки.")
+                        else:
+                            self._emit_log("Дополнительные каналы неактивны — возврат к AI-обработке стерео.")
+                    stereo = pcm6[:, :2].copy()
+                else:
+                    stereo = np.frombuffer(raw, dtype=np.float32).reshape(CHUNK_SAMPLES, 2).copy()
 
-                stereo_max, surround_51, telem = self.router.process_chunk(stereo)
-                self._log_telemetry_events(telem)
+                if use_passthrough and pcm6 is not None:
+                    telem = self._passthrough_telemetry(pcm6)
+                    self._log_telemetry_events(telem)
+                    stereo_max = stereo
+                    surround_51 = pcm6
+                else:
+                    self._yamnet_history.append(stereo)
+                    self._yamnet_blocks += 1
+                    if self._yamnet_blocks == 4:
+                        self._yamnet_blocks = 0
+                        # One replaceable job, aligned to captured samples (160 ms).
+                        with self._yamnet_lock:
+                            self._yamnet_pending = (self.router, tuple(self._yamnet_history))
+                            self._yamnet_ready.set()
+
+                    stereo_max, surround_51, telem = self.router.process_chunk(stereo)
+                    self._log_telemetry_events(telem)
 
                 if self._play_proc is not None and self._play_proc.stdin is not None:
                     if self._active_mode == "stereo_active":

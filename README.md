@@ -138,3 +138,13 @@ python3 -m venv .venv
 ## License
 
 [MIT](LICENSE)
+
+---
+
+## What's New in v2.0
+
+- **Native 5.1 Auto-Passthrough:** The virtual `SoundDJ_5_1` sink now captures 6 channels (`FL, FR, FC, LFE, RL, RR`). A background `pactl subscribe` watcher tracks multichannel streams off the real-time audio thread and automatically bypasses AI processing for native 5.1 sources (with a 2.5 s hold across brief front-only gaps).
+- **Improved 5.1 Separation & Dialogue Clarity:** Speech and object masks are now separated on the same STFT grid, preserving voice phase and interchannel balance while isolating labeled `wildlife` / `motion` cues more cleanly.
+- **Shockwave Mode & Boosted Rear Channels:** Added a continuous rear ambience bed (13 / 18 ms delays, ducked under dialogue), subtracted tracked objects directly from their active front buses (`L/R/C`), and increased rear speaker volume (`SL/SR`) so surround effects come through much more clearly.
+- **PipeWire Routing & Stability Fixes:** Separated the 6-channel `pacat` client (`SoundDJ 5.1`) with explicit unity volume (`65536`) to isolate WirePlumber per-channel levels from stereo playback, and ensured `AC3_5_1_Optical.monitor` stays attached to `parec`.
+- **Performance & UI:** Disabled unused stereo-max processing when running in `surround_51`, pinned BLAS/OpenMP threads to `1` in `launch.sh`, and updated the app title/desktop entry to **Sound DJ v2**.

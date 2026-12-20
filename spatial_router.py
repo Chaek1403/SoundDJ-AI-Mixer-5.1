@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from dataclasses import dataclass
 import math
 import time
@@ -102,12 +103,17 @@ class SpatialRouter:
     def __init__(self, dfnet: Optional[DeepFilterSeparator] = None) -> None:
         self.dfnet = dfnet
         self.config = RouterConfig()
+        self._mask_pool = ThreadPoolExecutor(max_workers=1)
+        self._mask_job = None
+        self._last_mask = np.zeros((self.CHUNK_FRAMES, self.N_FFT // 2 + 1), dtype=np.float32)
+        self._mask_conf = 0.0
+        self._mask_age = 0
 
         # Rolling mono & stereo buffers for overlap-add STFT
         ctx_len = (self.CONTEXT_FRAMES - 1) * self.HOP + self.N_FFT
         self._mono_ctx = np.zeros(ctx_len, dtype=np.float32)
         # Speech guide, center, diffuse L/R, and effect candidates L/R.
-        self._ola = np.zeros((8, self.N_FFT), dtype=np.float32)
+        self._ola = np.zeros((10, self.N_FFT), dtype=np.float32)
         self._tail = np.zeros((self.HOP, 2), dtype=np.float32)
         self._spectral_stats = np.zeros((3, self.N_FFT // 2 + 1), dtype=np.float32)
         self._center_mask = np.zeros(self.N_FFT // 2 + 1, dtype=np.float32)
@@ -165,8 +171,15 @@ class SpatialRouter:
         self._fx_t0: float = 0.0
         self._fx_gains = np.zeros(6)
         self._ambient_gain = 0.55
+        self._bed_zi = np.zeros((1, 2, 2))
+        self._bed_delay = np.zeros((864, 2))
+        self._bed_gain = 0.0
         self._last_fx_trigger = -1.0
         self._bass_env: float = 0.01
+
+    def finish_inference(self) -> None:
+        # A new router reuses this model's running normalization statistics.
+        self._mask_pool.shutdown(wait=True, cancel_futures=True)
 
     def _analyse(self, stereo: np.ndarray, event: SoundEventResult, show: bool) -> tuple[np.ndarray, np.ndarray, float, float]:
         incoming = np.concatenate((self._tail, stereo))
@@ -174,13 +187,30 @@ class SpatialRouter:
         mono = stereo.mean(axis=1)
         self._mono_ctx = np.concatenate((self._mono_ctx[self.CHUNK_SAMPLES:], mono))
         start = time.perf_counter()
-        if self.dfnet is not None:
-            masks, confidence = self.dfnet.estimate_speech_masks(self._mono_ctx, self.CHUNK_FRAMES)
+        if self.dfnet is None:
+            masks, confidence = self._last_mask, 0.0
+        elif self.config.mode == "surround_51":
+            self._mask_age += 1
+            if self._mask_job is None:
+                self._mask_job = self._mask_pool.submit(
+                    self.dfnet.estimate_speech_masks, self._mono_ctx, self.CHUNK_FRAMES)
+                self._mask_age = 0
+            try:
+                # Bound the audio thread's wait. Never queue another inference
+                # behind a slow job, and discard a result older than one block.
+                result = self._mask_job.result(timeout=0.010 if self._mask_age == 0 else 0)
+                if self._mask_age <= 1:
+                    self._last_mask, self._mask_conf = result
+                self._mask_job = None
+            except TimeoutError:
+                self._mask_conf *= 0.8
+            masks, confidence = self._last_mask, self._mask_conf
+            if self._mask_age > 1:
+                masks = np.zeros_like(masks)
         else:
-            masks = np.zeros((self.CHUNK_FRAMES, self.N_FFT // 2 + 1))
-            confidence = 0.0
+            masks, confidence = self.dfnet.estimate_speech_masks(self._mono_ctx, self.CHUNK_FRAMES)
         inference_ms = (time.perf_counter() - start) * 1000
-        output = np.empty((8, self.CHUNK_SAMPLES), dtype=np.float32)
+        output = np.empty((10, self.CHUNK_SAMPLES), dtype=np.float32)
         wildlife = float(np.clip((event.wildlife_prob - 0.10) / 0.32, 0, 1)) if show else 0.0
         motion_cue = max(event.motion_prob, 0.65 * event.vehicle_prob)
         motion = float(np.clip((motion_cue - 0.27) / 0.45, 0, 1)) if show else 0.0
@@ -189,6 +219,9 @@ class SpatialRouter:
         scene_band = np.maximum(wildlife * self._wildlife_band, max(motion, unlabelled) * self._motion_band)
         room_for_effects = 1 - 0.35 * event.music_prob
         labelled = max(event.wildlife_prob, event.motion_prob) > 0.20 or motion > 0.0
+        wave = self.config.mode == "surround_51" and self.config.explosion_mode == "shockwave"
+        # Only relax suppression for recognised non-vocal sounds in Wave.
+        focus = max(wildlife, motion) * np.clip(1 - 2 * max(voice, event.music_prob), 0, 1) if wave else 0.0
         measured = np.zeros_like(self._track_spectrum)
         for frame in range(self.CHUNK_FRAMES):
             n = frame * self.HOP
@@ -235,18 +268,32 @@ class SpatialRouter:
             effect = band * prominence * residual
             self._effect_mask += 0.25 * (effect - self._effect_mask)
             # Instantaneous balance also prevents a hard-panned onset leaking after a scene cut.
+            # Use one stereo-linked mask so speech keeps its interchannel level
+            # and phase. Render the residual and dialogue on the same STFT grid.
+            dialogue_mask = np.clip(masks[frame] * (0.55 + 0.45 * confidence), 0, 1)
+            remaining = 1.0 - dialogue_mask
+            object_mask = remaining * self._effect_mask
+            if focus > 0:
+                # A centred chirp can score highly on the speech mask too.
+                # Use only the labelled band, never broadband makeup gain.
+                cue_band = np.maximum(wildlife * self._wildlife_band, motion * self._motion_band)
+                object_mask = np.maximum(object_mask, focus * cue_band * prominence)
+            center_part = mid * (0.55 * remaining * self._center_mask * balance * share
+                                 + dialogue_mask * center)
             stems = np.stack((
                 mid * self._speech_mask * balance,
-                mid * self._center_mask * balance,
-                left * self._rear_mask * balance,
-                right * self._rear_mask * balance,
-                left * self._effect_mask,
-                right * self._effect_mask,
-                mid,
+                mid * remaining * self._center_mask * balance,
+                left * remaining * self._rear_mask * balance,
+                right * remaining * self._rear_mask * balance,
+                left * object_mask,
+                right * object_mask,
+                mid * remaining,
                 0.5 * (left - right),
+                mid * dialogue_mask * center,
+                center_part * object_mask,
             ))
             stems[:4] *= share
-            stems[6:] *= share
+            stems[6:8] *= share
             # Keep isolated fronts intact unless the classifier supports an object.
             if not (labelled or matched):
                 stems[4:6] *= share
@@ -296,7 +343,7 @@ class SpatialRouter:
 
     def _place_scene(
         self, channels: np.ndarray, dry: np.ndarray, left: np.ndarray, right: np.ndarray,
-        event: SoundEventResult, enabled: bool,
+        event: SoundEventResult, enabled: bool, object_center: np.ndarray,
     ) -> float | None:
         """Move a limited share of the effect candidate through the surrounds with target memory."""
         dest = np.zeros(6)
@@ -364,20 +411,35 @@ class SpatialRouter:
         fresh_track = active and not self._track_active and not recently_seen
         self._track_active = active
 
+        wave = self.config.mode == "surround_51" and self.config.explosion_mode == "shockwave"
         if active:
             side = float(np.clip(self._scene_pan, -1, 1))
             mix = min(0.66, 0.38 + 0.45 * math.sqrt(max(share, 0.002))) * max(0.35, self._scene_confidence)
             dest[0:2] = -0.40 * mix
             correlation = float(np.mean(left * right)) / (math.sqrt(energy_left * energy_right) + 1e-9)
             dest[2] = -0.40 * mix * max(0.0, correlation)
+            if wave:
+                # Subtract the selected component from its actual front buses.
+                # A centred object is split across L/R and C before this stage.
+                amount = 0.88 * self._scene_confidence
+                dest[0:2] = -amount
+                dest[2] = -math.sqrt(2) * amount
+                mix = 1.18 * self._scene_confidence
+                side = math.tanh(1.65 * side) / math.tanh(1.65)
             dest[4] = mix * math.sqrt((1 - side) / 2)
             dest[5] = mix * math.sqrt((1 + side) / 2)
 
         gains = np.linspace(self._scene_gains, dest, len(dry) + 1)[1:]
         self._scene_gains = dest
-        channels[:, 0] += gains[:, 0] * left
-        channels[:, 1] += gains[:, 1] * right
-        channels[:, 2] += gains[:, 2] * (0.5 * (left + right))
+        if wave:
+            left_front, right_front = left - object_center, right - object_center
+            center_front = object_center
+        else:
+            left_front, right_front = left, right
+            center_front = 0.5 * (left + right)
+        channels[:, 0] += gains[:, 0] * left_front
+        channels[:, 1] += gains[:, 1] * right_front
+        channels[:, 2] += gains[:, 2] * center_front
         rear_left = gains[:, 4] * (0.68 * left + 0.32 * right)
         rear_right = gains[:, 5] * (0.68 * right + 0.32 * left)
         channels[:, 4] += rear_left
@@ -408,6 +470,25 @@ class SpatialRouter:
             self._scene_vec_y /= norm
         return math.degrees(math.atan2(self._scene_vec_x, self._scene_vec_y))
 
+    def _wave_bed(self, dry, event):
+        # Stereo differences survive even when both sides have similar energy.
+        # Duck common content for dialogue. Keep low bass out of the surrounds.
+        filtered, self._bed_zi = sosfilt(self._sos_side, dry, axis=0, zi=self._bed_zi)
+        mid = 0.5 * (filtered[:, 0] + filtered[:, 1])
+        side = 0.5 * (filtered[:, 0] - filtered[:, 1])
+        speech = min(1.0, 2.5 * event.speech_prob)
+        target = (0.64 - 0.22 * event.music_prob) * (1 - speech)
+        target *= 1 - 0.75 * self._scene_confidence
+        gain = self._bed_gain + (0.85 if target < self._bed_gain else 0.38) * (target - self._bed_gain)
+        common = mid * np.linspace(self._bed_gain, gain, len(mid) + 1)[1:]
+        self._bed_gain = gain
+        width = 0.90 - 0.55 * self._scene_confidence
+        bed = np.column_stack((common + width * side, common - width * side))
+        # 13 and 18 ms, continuous across 40 ms blocks.
+        buf = np.concatenate((self._bed_delay, bed))
+        self._bed_delay = buf[-864:].copy()
+        return np.column_stack((buf[240:240+len(dry), 0], buf[:len(dry), 1]))
+
     def stereo_preview(self, surround: np.ndarray) -> np.ndarray:
         fl, fr, fc, lfe, sl, sr = surround.T
         # Fold the sub feed back into stereo: the fronts gave up this bass.
@@ -428,9 +509,11 @@ class SpatialRouter:
         distinct_cue = max(event.wildlife_prob, event.motion_prob) > 0.20
         natural_scene = cinema and (distinct_cue or self._track_active)
         dry, stems, speech_conf, inf_ms = self._analyse(stereo_48k, event, show_enabled or natural_scene)
-        speech, center, ambient_l, ambient_r, effect_l, effect_r, common_mid, shared_side = stems
-        bass, self._bass_zi = sosfilt(self._sos_bass, dry, axis=0, zi=self._bass_zi)
-        stereo_max = self._stereo(dry, speech, bass, shared_side)
+        speech, center, ambient_l, ambient_r, effect_l, effect_r, common_mid, shared_side, dialogue_center, object_center = stems
+        stereo_max = dry
+        if self.config.mode != "surround_51":
+            bass, self._bass_zi = sosfilt(self._sos_bass, dry, axis=0, zi=self._bass_zi)
+            stereo_max = self._stereo(dry, speech, bass, shared_side)
         low, self._common_bass_zi = sosfilt(self._sos_bass, common_mid, zi=self._common_bass_zi)
         level = float(np.sqrt(np.mean(low**2)))
         spike = level > max(0.025, self._bass_env * 1.65)
@@ -452,7 +535,7 @@ class SpatialRouter:
                 self._impact_peak = level
 
         # Relocate, rather than duplicate, center information and ambient energy.
-        extracted = 0.55 * center + 0.16 * speech
+        extracted = 0.55 * center + dialogue_center
         # Send some common low-frequency energy to the sub and take that
         # same contribution out of the fronts. Side bass stays in place.
         lfe = 0.45 * low
@@ -471,7 +554,7 @@ class SpatialRouter:
         pan_deg = 0.0
         fx_prog = 0.0
         destination = np.zeros(6)
-        source = common_mid - 0.85 * speech
+        source = common_mid
         if self._fx_type != "idle":
             duration = 0.64 if self._fx_type == "shockwave" else 0.92
             age = self._audio_time - self._fx_t0
@@ -493,7 +576,7 @@ class SpatialRouter:
             source = (1 - tail_mix) * source + tail_mix * low
             if self._fx_type == "shockwave":
                 front = 0.22 * strength * (1 - fx_prog)
-                rear = 0.32 * strength * fx_prog
+                rear = 0.68 * strength * fx_prog if self.config.mode == "surround_51" else 0.32 * strength * fx_prog
                 destination[:] = (front, front, 0, 0.21 * strength, rear, rear)
                 route_note = "Шоу · Ударная волна"
                 pan_deg = 150 * fx_prog
@@ -516,7 +599,7 @@ class SpatialRouter:
         # already running. Weaker guesses still wait for that effect to end.
         allow_scene = natural_scene or (show_enabled and (self._fx_type == "idle" or distinct_cue or self._track_active))
         scene_angle = self._place_scene(
-            channels, dry, effect_l, effect_r, event, allow_scene,
+            channels, dry, effect_l, effect_r, event, allow_scene, object_center,
         )
         active_fx = self._fx_type
         if scene_angle is not None:
@@ -526,6 +609,15 @@ class SpatialRouter:
             preset = "Кино" if cinema else "Шоу"
             cue_name = "Природа" if nature else "Движение"
             route_note = f"{preset} · {cue_name} в тылах"
+        if show == "shockwave" and self.config.mode == "surround_51":
+            channels[:, 4:6] += self._wave_bed(dry, event)
+            # Wave rear trims before the linked peak limiter.
+            channels[:, 4] *= 2.25
+            channels[:, 5] *= 3.0
+        else:
+            self._bed_delay.fill(0)
+            self._bed_zi.fill(0)
+            self._bed_gain = 0.0
         surround_51 = self._surround_limiter.process(channels)
 
         ch_db = {name: _rms_db(surround_51[:, idx]) for idx, name in enumerate(CHANNELS_51)}
